@@ -138,6 +138,24 @@ count = #commands
 staleClick()
 assert(#commands == count and not find(tree, "com.android.deskclock"))
 
+onOpen()
+statusChanged(withApps)
+didClose = false
+find(tree, "shortcut-com.android.settings").props.onClick()
+local shortcutToken = commands[#commands].token
+assert(shortcutToken and not didClose)
+find(tree, "apps.all").props.onClick()
+find(tree, "com.android.deskclock").props.onClick()
+local drawerToken = commands[#commands].token
+assert(drawerToken and drawerToken ~= shortcutToken)
+local launched = table.clone(withApps)
+launched.windowRequest = shortcutToken
+statusChanged(launched)
+assert(not didClose, "An older launch must not dismiss the drawer")
+launched.windowRequest = drawerToken
+statusChanged(launched)
+assert(didClose, "The panel must release keyboard focus when the selected app opens")
+
 onClose()
 count = #commands
 onPixelText("closed"); onPixelKey("Return", "true")

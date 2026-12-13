@@ -312,20 +312,26 @@ class CommandTests(unittest.TestCase):
             self.request({"action": "startApp", "target": "USB2", "package": "com.android.settings"})
             self.request({"action": "startApp", "target": "USB1", "package": "unknown.package"})
             child.assert_not_called()
-            self.request({"action": "startApp", "target": "USB1", "package": "com.android.settings"})
-            self.request({"action": "startApp", "target": "USB1", "package": "com.android.settings"})
+            request = {"action": "startApp", "target": "USB1", "package": "com.android.settings"}
+            self.request(dict(request, token="first"))
+            self.request(dict(request, token="second"))
             child.assert_called_once()
             argv = child.call_args.args[0]
             self.assertIn("--flex-display", argv)
             self.assertIn("--serial=USB1", argv)
+            self.assertNotIn("--no-clipboard-autosync", argv)
             display.error.return_value = "[server] INFO: New display: 432x768/160 (id=195)"
             self.bridge.poll_app_windows()
+            self.assertFalse(self.bridge.model.get("windowRequest"))
             self.bridge.poll_app_windows()
+            self.assertEqual(self.bridge.model["windowRequest"], "second")
             adb_command = child.call_args.args[0]
             self.assertEqual(adb_command[:4], ["adb", "-s", "USB1", "shell"])
             self.assertEqual(shlex.split(adb_command[4]), [
                 "sh", "-c", backend.LAUNCH_APP, "androidconnect", "com.android.settings", "195"])
             launcher.stop.assert_called_once()
+            self.request(dict(request, token="already-running"))
+            self.assertEqual(self.bridge.model["windowRequest"], "already-running")
             self.assertEqual(self.bridge.model["appDrawer"]["launches"], {"com.android.settings": 1})
             preview.stop.assert_not_called()
             self.bridge.handle({"action": "close"})
@@ -333,6 +339,29 @@ class CommandTests(unittest.TestCase):
             display.stop.assert_not_called()
             self.bridge.close()
             display.stop.assert_called_once()
+
+    def test_search_field_keyboard_is_scoped_to_app_and_device(self):
+        for package, sdk, local_ime, uhid in (
+            ("com.pedidosya", "37", True, True),
+            ("com.whatsapp", "35", True, True),
+            ("com.whatsapp", "34", True, False),
+            ("com.pedidosya", "", True, False),
+            ("com.whatsapp", backend.OperationError("Timed out"), True, False),
+            ("com.android.chrome", "37", False, False),
+        ):
+            with self.subTest(package=package, sdk=sdk), patch("backend.Child") as child, patch("backend.adb") as adb:
+                if isinstance(sdk, Exception):
+                    adb.side_effect = sdk
+                else:
+                    adb.return_value = sdk
+                self.bridge.model["appDrawer"] = {"serial": "USB1", "apps": [{"package": package, "name": "App"}]}
+                self.bridge.start_app(package)
+                argv = child.call_args.args[0]
+                self.assertEqual("--display-ime-policy=local" in argv, local_ime)
+                self.assertEqual("--keyboard=uhid" in argv, uhid)
+                self.assertNotIn("--no-clipboard-autosync", argv)
+                self.assertEqual(adb.called, local_ime)
+                self.bridge.app_windows.pop(("USB1", package)).stop()
 
     def test_launch_uses_the_selected_packages_explicit_launcher_alias(self):
         main = ["-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"]
@@ -366,7 +395,7 @@ class CommandTests(unittest.TestCase):
         self.bridge.model.update(keepAwake=True, dim=True)
         with patch("backend.shutil.which", side_effect=lambda name: "/tool" if name in {"adb", "scrcpy"} else None), \
              patch("backend.Child") as child, patch("backend.adb") as adb:
-            for audio in (False, True):
+            for audio, expect_keep_active in ((False, True), (True, False)):
                 self.bridge.model["audio"] = audio
                 self.bridge.handle({"action": "window", "token": "test-window"})
                 argv = child.call_args.args[0]
@@ -374,8 +403,10 @@ class CommandTests(unittest.TestCase):
                 self.assertFalse(any("v4l2" in arg or arg == "--no-window" for arg in argv))
                 self.assertIn("--no-clipboard-autosync", argv)
                 self.assertEqual("--no-audio" in argv, not audio)
+                self.assertEqual("--keep-active" in argv, expect_keep_active)
+                self.assertNotIn("--stay-awake", argv)
+                self.assertFalse(any(arg.startswith("--screen-off-timeout") for arg in argv))
                 if not audio:
-                    self.assertIn("--stay-awake", argv)
                     self.assertIn("--turn-screen-off", argv)
                 self.assertIsNone(self.bridge.frames)
                 self.assertIsNone(self.bridge.scrcpy)
@@ -478,8 +509,9 @@ class CommandTests(unittest.TestCase):
              patch("backend.Child") as child, patch("backend.FrameServer") as frames:
             child.return_value.error.return_value = "No video mirroring, SDK mouse disabled"
             with contextlib.redirect_stdout(io.StringIO()):
-                for audio, fps in ((False, 30), (True, 60)):
+                for audio, fps, awake in ((False, 30, False), (True, 60, True)):
                     self.bridge.model["audio"] = audio
+                    self.bridge.model["keepAwake"] = awake
                     self.bridge.config["fps"] = fps
                     self.bridge.start_mirror()
                     self.assertEqual(display_probe.call_count, 1)
@@ -487,6 +519,9 @@ class CommandTests(unittest.TestCase):
                     display_probe.reset_mock()
                     argv = child.call_args.args[0]
                     self.assertIn("--no-window", argv)
+                    self.assertEqual("--keep-active" in argv, awake)
+                    self.assertNotIn("--stay-awake", argv)
+                    self.assertFalse(any(arg.startswith("--screen-off-timeout") for arg in argv))
                     self.assertEqual("--no-audio" in argv, not audio)
                     self.assertIn("--max-fps=" + str(fps), argv)
                     video = frames.call_args.args[1]
@@ -499,6 +534,24 @@ class CommandTests(unittest.TestCase):
                                      (self.bridge.model["width"], self.bridge.model["height"]))
                     self.assertEqual(video[video.index("-fps_mode") + 1], "passthrough")
             child.return_value.error.assert_not_called()
+
+    def test_keep_awake_checks_support_before_restarting_the_preview(self):
+        with patch("backend.run", side_effect=["old scrcpy", "--keep-active"]) as run, \
+             patch.object(self.bridge, "start_mirror") as restart:
+            toggle = {"action": "keepAwake"}
+            self.bridge.handle(toggle)
+            run.assert_not_called()
+            self.bridge.scrcpy = Mock()
+            with self.assertRaisesRegex(backend.OperationError, "scrcpy 4.0"):
+                self.bridge.handle(toggle)
+            self.assertFalse(self.bridge.model["keepAwake"])
+            restart.assert_not_called()
+            self.bridge.handle(toggle)
+            self.assertTrue(self.bridge.model["keepAwake"])
+            self.bridge.handle(toggle)
+            self.assertFalse(self.bridge.model["keepAwake"])
+            self.assertEqual(restart.call_count, 2)
+            self.assertEqual(run.call_count, 2)
 
     def test_mirror_becomes_ready_only_after_actual_frames(self):
         frames = SimpleNamespace(ever_connected=False)

@@ -199,8 +199,9 @@ are still required; KDE Connect cannot enable them.
   pending scrolling waits while the companion is busy and is discarded on
   close, disconnect, or target change. Other panel controls keep normal scrolling.
 - Optional audio, keep-awake, and screen-off controls. Changing these restarts
-  only the owned scrcpy session. scrcpy owns/restores its screen timeout/power
-  settings; closing the panel stops that session. Audio is enabled initially;
+  only the owned scrcpy session. Keep awake requires scrcpy 4.0 or newer and
+  uses `--keep-active` to signal activity during mirroring. The phone keeps its
+  saved display timeout and charging preferences. Audio is enabled initially;
   the header's audio button can mute it.
 - Screenshot, recording, keep-awake, and screen-off form a labeled 2×2 quick-action
   grid beside the phone. Cards, circular icon backplates, and status badges scale
