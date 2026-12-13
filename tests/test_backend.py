@@ -321,11 +321,10 @@ class CommandTests(unittest.TestCase):
             display.error.return_value = "[server] INFO: New display: 432x768/160 (id=195)"
             self.bridge.poll_app_windows()
             self.bridge.poll_app_windows()
-            self.assertEqual(child.call_args.args[0], [
-                "adb", "-s", "USB1", "shell", "am", "start", "--user", "current",
-                "--display", "195", "--windowingMode", "1", "-a", "android.intent.action.MAIN",
-                "-c", "android.intent.category.LAUNCHER", "-p", "com.android.settings",
-            ])
+            adb_command = child.call_args.args[0]
+            self.assertEqual(adb_command[:4], ["adb", "-s", "USB1", "shell"])
+            self.assertEqual(shlex.split(adb_command[4]), [
+                "sh", "-c", backend.LAUNCH_APP, "androidconnect", "com.android.settings", "195"])
             launcher.stop.assert_called_once()
             self.assertEqual(self.bridge.model["appDrawer"]["launches"], {"com.android.settings": 1})
             preview.stop.assert_not_called()
@@ -334,6 +333,32 @@ class CommandTests(unittest.TestCase):
             display.stop.assert_not_called()
             self.bridge.close()
             display.stop.assert_called_once()
+
+    def test_launch_uses_the_selected_packages_explicit_launcher_alias(self):
+        main = ["-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"]
+        package = "com.discord"
+        alias = package + "/.main.Main$Alias"
+        cmd = self.path / "cmd"
+        am = self.path / "am"
+        cmd.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$QUERY_LOG"\nprintf "%s\\n" "$ACTIVITIES"\n')
+        am.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        cmd.chmod(0o700)
+        am.chmod(0o700)
+        query_log = self.path / "query"
+        env = dict(os.environ, PATH=str(self.path) + os.pathsep + os.environ["PATH"], QUERY_LOG=str(query_log))
+        for output in (alias + "\n" + package + "/.Other", "other.app/.Main", "No activities found"):
+            result = subprocess.run(["sh", "-c", backend.LAUNCH_APP, "androidconnect", package, "195"],
+                                    env=dict(env, ACTIVITIES=output), capture_output=True, text=True)
+            self.assertEqual(query_log.read_text().splitlines(),
+                             ["package", "query-activities", "--components", "--user", "current", *main, "-p", package])
+            if output.startswith(alias):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(),
+                                 ["start", "--user", "current", "--display", "195", "--windowingMode", "1", *main, "-n", alias])
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("No launcher activity", result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def test_window_handoff_stops_embedded_video_and_survives_panel_close(self):
         embedded, frames = Mock(), Mock()
