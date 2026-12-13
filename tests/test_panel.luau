@@ -90,6 +90,8 @@ testStatus.phoneSize, testStatus.phoneSizeDirection = 3, -1
 onOpen()
 for _, expected in { 540, 432, 540, 720 } do
   onCyclePhoneSize(); assert(find(tree, "phone").props.height == expected)
+  assert(find(tree, "status-content").kind == "column", "Status must fit the panel without its own scrollbar")
+  assert(find(tree, "body").props.height == nil, "Status must be able to grow with its contents")
 end
 find(tree, "actions.more").props.onClick()
 for _, key in { "actions.devices", "actions.browse", "actions.send_file", "actions.ring", "actions.type_text", "actions.diagnostics" } do
@@ -101,6 +103,40 @@ multiple.adb = {{serial = "TEST", name = "One", state = "device"}, {serial = "SE
 statusChanged(multiple); assert(find(tree, "adb"))
 find(tree, "actions.wireless").props.onClick()
 assert(commands[#commands].action == "wirelessOpen")
+
+find(tree, "actions.back_to_status").props.onClick()
+find(tree, "apps.all").props.onClick()
+assert(commands[#commands].action == "listApps" and commands[#commands].target == "TEST")
+local withApps = table.clone(multiple)
+withApps.appDrawer = { serial = "TEST", iconDirectory = "/tmp/icon-cache", apps = {
+  { name = "Settings", package = "com.android.settings", icon = "a3b7c5d6e8f90000" },
+  { name = "Clock", package = "com.android.deskclock" },
+} }
+statusChanged(withApps)
+find(tree, "actions.back_to_status").props.onClick()
+assert(find(find(tree, "quick-actions"), "app-shortcuts"))
+assert(find(tree, "shortcut-com.android.settings").children[1].props.path
+  == "/tmp/icon-cache/com.android.settings.a3b7c5d6e8f90000.png")
+withApps.appDrawer.launches = { ["com.android.deskclock"] = 2 }
+statusChanged(withApps)
+local grid = find(tree, "app-shortcuts").children[2]
+assert(grid.children[1].children[1].props.key == "shortcut-com.android.deskclock")
+find(tree, "apps.all").props.onClick()
+assert(find(tree, "app-results-").kind == "scroll", "All apps must retain a bounded scroll viewport")
+assert(find(tree, "row-com.android.settings").children[1].kind == "image")
+find(tree, "com.android.settings").props.onClick()
+assert(commands[#commands].action == "startApp" and commands[#commands].package == "com.android.settings")
+local search = find(tree, "drawer").children[2]
+search.props.onChange("DESKCLOCK")
+assert(find(tree, "com.android.deskclock") and not find(tree, "com.android.settings"))
+local staleClick = find(tree, "com.android.deskclock").props.onClick
+local newPhone = table.clone(withApps)
+newPhone.serial = "SECOND"
+statusChanged(newPhone)
+assert(commands[#commands].action == "listApps" and commands[#commands].target == "SECOND")
+count = #commands
+staleClick()
+assert(#commands == count and not find(tree, "com.android.deskclock"))
 
 onClose()
 count = #commands

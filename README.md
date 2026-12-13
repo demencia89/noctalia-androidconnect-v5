@@ -1,6 +1,6 @@
 # AndroidConnect for Noctalia v5
 
-Version **2.4.2** uses upstream Noctalia's `ui.pixelStream` and content-sized
+Version **2.6.0** uses upstream Noctalia's `ui.pixelStream` and content-sized
 panel height. It requires **plugin API 43 or newer**, including
 the current palette roles and `height = "content"` with `max_height`. The
 pixel-stream migration was originally
@@ -16,6 +16,14 @@ See upstream's [Pixel streams documentation](https://github.com/noctalia-dev/noc
 
 The [v4 QML plugin](https://github.com/demencia89/noctalia-shell-androidconnect-plugin)
 remains in its own repository, with independent releases and update workflow.
+
+## Changes in 2.6.0
+
+The panel shows shortcuts under **Keep awake** and **Screen off**. **All apps**
+opens a searchable, scrollable catalog for the selected phone. App windows use
+scrcpy's flex displays so Android adapts as you resize the desktop window. A
+bundled one-shot reader retrieves launcher icons over authorized ADB and caches
+them locally.
 
 ## Changes in 2.4.2
 

@@ -47,6 +47,18 @@
     "type_text": "Text to type on Android", "send_text": "Send text", "wireless": "Wireless",
     "refresh": "Refresh devices", "settings": "Settings", "close": "Close"
   },
+  "apps": {
+    "title": "Android apps",
+    "all": "All apps",
+    "most_used": "Most used",
+    "search": "Search apps or packages",
+    "refresh": "Reload apps",
+    "connect": "Connect a phone with ADB to browse its apps.",
+    "loading": "Loading apps…",
+    "empty": "No launchable apps found.",
+    "no_matches": "No matching apps.",
+    "launch_error": "Could not open the Android app window."
+  },
   "rename": {
     "name": "Device nickname", "save": "Save name", "reset": "Reset name",
     "local_only": "Saved only in AndroidConnect. Leave blank to restore the original name."

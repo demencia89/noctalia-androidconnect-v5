@@ -22,15 +22,76 @@ import time
 from types import SimpleNamespace
 import unittest
 import xml.etree.ElementTree as ET
+import zlib
 from unittest.mock import Mock, patch
 
 PLUGIN = Path(__file__).resolve().parents[1] / "androidconnect"
 sys.path.insert(0, str(PLUGIN))
 import backend
+import app_icons
 from video import FrameServer, phone_filter, phone_geometry, preview_size
 
 
+def launcher_png(color=0, rows=96):
+    def chunk(kind, contents):
+        return struct.pack(">I", len(contents)) + kind + contents + struct.pack(">I", zlib.crc32(kind + contents))
+
+    header = struct.pack(">IIBBBBB", 96, 96, 8, 6, 0, 0, 0)
+    pixels = (b"\0" + bytes([color]) * (96 * 4)) * rows
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b"")
+
+
 class ParsingTests(unittest.TestCase):
+    def test_launcher_icons_are_scoped_to_requested_packages(self):
+        icon = launcher_png()
+        png = base64.b64encode(icon).decode()
+        with patch("app_icons.HELPER") as helper:
+            helper.is_file.return_value = True
+            helper.__str__.return_value = "app-icons.jar"
+            adb = Mock(side_effect=[
+                "/data/local/tmp/androidconnect-icons.Abc12345", "", "",
+                f"com.android.settings\t{png}\norg.example.other\t{png}\norg.example.invalid\terror", "",
+            ])
+            result = app_icons.read_icons(adb, "TEST", ["com.android.settings", "org.example.invalid", "invalid;cmd"])
+        self.assertEqual(result, {"com.android.settings": icon})
+        self.assertEqual(adb.call_args_list[3].kwargs["input"], "com.android.settings\norg.example.invalid\n")
+        self.assertIn("rmdir /data/local/tmp/androidconnect-icons.Abc12345", adb.call_args.args[-1])
+
+    def test_replacing_an_icon_changes_its_cache_path(self):
+        package = "com.android.settings"
+        with tempfile.TemporaryDirectory() as data, patch("app_icons.read_icons") as read:
+            directory = app_icons.cache_directory(Path(data), "TEST")
+            read.return_value = {package: launcher_png()}
+            digest = app_icons.refresh_icons(None, "TEST", directory, [package], {})[package]
+            first = directory / f"{package}.{digest}.png"
+            cached = app_icons.cached_icons(directory, [package])
+            self.assertEqual(cached[package][0], first)
+            read.return_value = {package: launcher_png(color=1)}
+            digest = app_icons.refresh_icons(None, "TEST", directory, [package], cached)[package]
+            second = directory / f"{package}.{digest}.png"
+            self.assertNotEqual(first, second)
+            self.assertFalse(first.exists())
+            self.assertEqual(second.read_bytes(), read.return_value[package])
+
+    def test_icon_validator_rejects_invalid_and_oversized_png_data(self):
+        valid = launcher_png()
+        self.assertTrue(app_icons.valid_icon(valid))
+        for invalid in (valid[:-4], valid + b"trailing", launcher_png(rows=97), launcher_png(rows=4096)):
+            self.assertFalse(app_icons.valid_icon(invalid))
+
+    def test_app_list_preserves_labels_and_uses_exact_packages(self):
+        help_text = "--list-apps --new-display --start-app --flex-display"
+        output = "INFO: List of apps:\n * Settings  com.android.settings\n - Áudio Player  org.example.audio"
+        with patch("backend.run", side_effect=[help_text, output]) as run:
+            self.assertEqual(backend.list_apps("TEST"), [
+                {"package": "com.android.settings", "name": "Settings"},
+                {"package": "org.example.audio", "name": "Áudio Player"},
+            ])
+            self.assertEqual(run.call_args.args[0], ["scrcpy", "--serial=TEST", "--list-apps"])
+        with patch("backend.run", return_value=help_text.replace("--flex-display", "")):
+            with self.assertRaisesRegex(backend.OperationError, "flex-display"):
+                backend.list_apps("TEST")
+
     def test_adb_states(self):
         devices = backend.parse_adb("""List of devices attached
 USB1 device usb:1-2 product:p model:Test_Phone transport_id:1
@@ -209,6 +270,70 @@ class CommandTests(unittest.TestCase):
             self.bridge.panel_open = True
             self.request({"action": "window", "target": "USB1", "token": "current"})
             start.assert_called_once_with("current")
+
+    def test_app_list_result_for_a_previous_device_is_discarded(self):
+        pool, completed = Mock(), Future()
+        pool.submit.return_value = completed
+        self.bridge.request_apps()
+        self.bridge.poll_apps(pool)
+        self.bridge.model["serial"] = "USB2"
+        completed.set_result([{"package": "org.example.app", "name": "Old phone app"}])
+        self.bridge.poll_apps(pool)
+        self.assertEqual(self.bridge.model["appDrawer"], {})
+
+    def test_large_app_catalog_stays_off_the_status_stream(self):
+        drawer = {
+            "serial": "USB1", "launches": {},
+            "apps": [{"name": "App" * 21, "package": f"org.example.app{i}", "icon": "a" * 16} for i in range(1200)],
+        }
+        self.bridge.model["appDrawer"] = drawer
+        self.bridge.save_app_catalog()
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.bridge.publish()
+        self.assertLess(len(stdout.getvalue()), 65536)
+        self.assertGreater((self.path / "apps.catalog").stat().st_size, 65536)
+        status = json.loads(stdout.getvalue())["value"]["appDrawer"]
+        catalog = json.loads((self.path / "apps.catalog").read_text())
+        self.assertEqual(catalog["revision"], status["catalogRevision"])
+        self.assertEqual(catalog["apps"], drawer["apps"])
+        self.assertNotIn("apps", status)
+
+    def test_app_window_is_independent_of_panel_and_full_phone_window(self):
+        self.bridge.model["appDrawer"] = {
+            "serial": "USB1", "apps": [{"package": "com.android.settings", "name": "Settings"}],
+        }
+        self.bridge.scrcpy = preview = Mock()
+        display, launcher = Mock(), Mock()
+        display.process.poll.return_value = None
+        launcher.process.poll.return_value = 0
+        launcher.process.returncode = 0
+        launcher.error.return_value = "Starting: Intent"
+        with patch("backend.Child", side_effect=[display, launcher]) as child:
+            self.request({"action": "startApp", "target": "USB2", "package": "com.android.settings"})
+            self.request({"action": "startApp", "target": "USB1", "package": "unknown.package"})
+            child.assert_not_called()
+            self.request({"action": "startApp", "target": "USB1", "package": "com.android.settings"})
+            self.request({"action": "startApp", "target": "USB1", "package": "com.android.settings"})
+            child.assert_called_once()
+            argv = child.call_args.args[0]
+            self.assertIn("--flex-display", argv)
+            self.assertIn("--serial=USB1", argv)
+            display.error.return_value = "[server] INFO: New display: 432x768/160 (id=195)"
+            self.bridge.poll_app_windows()
+            self.bridge.poll_app_windows()
+            self.assertEqual(child.call_args.args[0], [
+                "adb", "-s", "USB1", "shell", "am", "start", "--user", "current",
+                "--display", "195", "--windowingMode", "1", "-a", "android.intent.action.MAIN",
+                "-c", "android.intent.category.LAUNCHER", "-p", "com.android.settings",
+            ])
+            launcher.stop.assert_called_once()
+            self.assertEqual(self.bridge.model["appDrawer"]["launches"], {"com.android.settings": 1})
+            preview.stop.assert_not_called()
+            self.bridge.handle({"action": "close"})
+            self.bridge.handle({"action": "open"})
+            display.stop.assert_not_called()
+            self.bridge.close()
+            display.stop.assert_called_once()
 
     def test_window_handoff_stops_embedded_video_and_survives_panel_close(self):
         embedded, frames = Mock(), Mock()
